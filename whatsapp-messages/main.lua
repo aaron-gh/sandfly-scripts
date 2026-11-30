@@ -1,11 +1,11 @@
 local manifest = {
   id = 'whatsapp-messages',
   name = 'WhatsApp messages',
-  version = '3.7',
+  version = '4.0',
   author = 'Aaron Hewitt',
-  minApiVersion = 2,
-  testedApiVersion = 2,
-  description = 'Reads each message in a WhatsApp chat as one item: sender, content, the message it replies to, and time. Play, playback speed and the other buttons in a message are in its Actions menu. In the chats list, swiping skips each chat\'s photo, which opens the profile from the chat\'s Actions menu.',
+  minApiVersion = 6,
+  testedApiVersion = 7,
+  description = 'Reads each message in a WhatsApp chat as one item: sender, content, the message it replies to, and time. Play, playback speed and the other buttons in a message are in its Actions menu. In the chats list, swiping skips each chat\'s photo, which opens the profile from the chat\'s Actions menu. In a chat, one command records or sends a voice message: when not recording, it presses the voice message button, which starts a locked recording, and keeps SandFly quiet while you record, so that notifications are not heard. SandFly speaks again when you press Pause, Send or Cancel, or move focus yourself. Two more commands go to the unread messages and to the newest messages of a chat. Settings read each chat with its unread count first, and the voice message button by a short name.',
   apps = {
     { package = 'com.whatsapp', activity = 'Conversation' },
     { package = 'com.whatsapp', activity = 'HomeActivity' },
@@ -13,7 +13,19 @@ local manifest = {
     { package = 'com.whatsapp.w4b', activity = 'HomeActivity' },
   },
   permissions = { 'screen', 'actions', 'speech', 'input' },
-  settings = { { key = 'expandLong', type = 'switch', title = 'Expand long messages', default = true } },
+  settings = {
+    { key = 'expandLong', type = 'switch', title = 'Expand long messages', default = true },
+    { key = 'unreadFirst', type = 'switch', title = 'Unread count first in the chats list',
+      summary = 'Each chat is read with the number of unread messages first, then the name, the sender, the last message, the time and whether it is muted.' },
+    { key = 'shortVoiceButton', type = 'switch', title = 'Short name for the voice message button',
+      summary = 'The voice message button is read as Voice message, without WhatsApp\'s description of how to hold, swipe and lift it.' },
+  },
+  -- Assigned in Commands > Scripts.
+  commands = {
+    { id = 'vn', title = 'Record or send a voice message' },
+    { id = 'unread', title = 'Go to unread messages' },
+    { id = 'newest', title = 'Go to the newest messages' },
+  },
   rules = {
     { match = { parentId = 'list', className = 'ViewGroup' }, group = true, activity = 'Conversation' },
     -- A double tap on a photo message opens the photo, not the row.
@@ -546,9 +558,12 @@ local function expand(row, list, read_more, count)
 end
 
 local expand_long = sf.settings.get('expandLong') ~= false
+local apply_reading_rules -- below
 sf.onSettingChange(function(key, value)
   if key == 'expandLong' then
     expand_long = value ~= false
+  elseif key == 'unreadFirst' or key == 'shortVoiceButton' then
+    apply_reading_rules()
   end
 end)
 
@@ -572,7 +587,9 @@ local function say_row(item, fallback, count)
   end
 end
 
+local end_quiet_on_input -- below
 sf.onFocus(function(item, text)
+  end_quiet_on_input()
   focus_count = focus_count + 1
   -- Only the id is looked at here, which needs no call to WhatsApp.
   if short_id(item):sub(1, 17) ~= 'conversation_row_' then
@@ -692,3 +709,257 @@ sf.onActions(function(item)
   end
   return actions
 end)
+
+-- The voice message command finds its buttons by view id, so it works in any language.
+local MIC = 'voice_note_btn'
+local SEND = 'draft_send_v2'
+local DURATION = 'voice_note_info_v2'
+
+local function visible(query)
+  local found = sf.screen.find(query)
+  if found and found.visible then
+    return found
+  end
+end
+
+local function is_recording()
+  return visible(SEND) ~= nil and visible(DURATION) ~= nil
+end
+
+local function has_id(item, id)
+  return item ~= nil and item.id ~= nil and item.id:find(':id/' .. id .. '$') ~= nil
+end
+
+-- SandFly is muted while recording, so that notifications aren't recorded. A mute lasts at most
+-- 10 seconds, so it is renewed.
+local MUTE_MS = 10000
+local quiet = false
+local renew_timer = nil
+
+-- The script's own focus and press of the button don't end the quiet.
+local OWN_ACTIONS_MS = 1500
+local own_actions_until = 0
+
+-- After sending, WhatsApp moves focus around for a moment.
+local AFTER_SEND_MS = 2000
+
+local function mute(ms)
+  sf.feedback.mute({ speech = true, sounds = true }, ms or MUTE_MS)
+end
+
+local function stop_quiet()
+  if not quiet then
+    return
+  end
+  quiet = false
+  if renew_timer then
+    sf.clearTimer(renew_timer)
+    renew_timer = nil
+  end
+  sf.feedback.unmute()
+end
+
+local function start_quiet()
+  quiet = true
+  mute()
+  renew_timer = sf.setInterval(function()
+    if not quiet then
+      return
+    end
+    if is_recording() then
+      mute()
+    else
+      stop_quiet()
+    end
+  end, MUTE_MS - 1000)
+end
+
+-- Pause, Send, Cancel or any other press ends the quiet.
+sf.onClick(function(event)
+  if quiet and sf.clock() >= own_actions_until then
+    stop_quiet()
+  end
+  if has_id(event.node, SEND) then
+    mute(AFTER_SEND_MS)
+  end
+end)
+
+-- So does focus moved by the user.
+end_quiet_on_input = function()
+  if quiet and sf.clock() >= own_actions_until then
+    stop_quiet()
+  end
+end
+
+sf.onAppLeave(function()
+  stop_quiet()
+end)
+
+local function send()
+  stop_quiet()
+  local button = visible(SEND)
+  if button and sf.screen.click(button) then
+    mute(AFTER_SEND_MS)
+    sf.vibrate(80)
+  else
+    sf.message(tr('The send button could not be pressed'))
+  end
+end
+
+local function record()
+  local mic = visible(MIC)
+  if not mic then
+    sf.message(tr('No voice message button on this screen'))
+    return
+  end
+  own_actions_until = sf.clock() + OWN_ACTIONS_MS
+  start_quiet()
+  -- The button has no click action, and a tap doesn't record. The activate command, as a double tap,
+  -- starts a locked recording.
+  mic:focus()
+  sf.sleep(100)
+  if sf.commands.run('PERFORM_CLICK_ACTION') == false then
+    stop_quiet()
+    sf.message(tr('The voice message button could not be pressed'))
+    return
+  end
+  for _ = 1, 20 do
+    sf.sleep(100)
+    if is_recording() then
+      sf.vibrate({ 60, 80, 60 })
+      return
+    end
+  end
+  stop_quiet()
+  sf.message(tr('The recording did not lock'))
+end
+
+sf.onCommand('vn', function()
+  if is_recording() then
+    send()
+  else
+    record()
+  end
+end)
+
+-- The divider above the first unread message of a chat, and the one WhatsApp shows instead, with a
+-- Meta AI summary, when there are many.
+local UNREAD_DIVIDERS = { 'unread_divider_tv', 'meta_ai_unread_tv' }
+local MESSAGES = { id = 'list', className = 'ListView' }
+
+-- A divider in the list counts even when not shown, as WhatsApp can put it under the title bar.
+-- Focusing it brings it into view.
+local function find_divider()
+  for _, id in ipairs(UNREAD_DIVIDERS) do
+    local divider = sf.screen.find(id)
+    if divider then
+      return divider
+    end
+  end
+end
+
+-- With many unread messages, the divider is many screens up.
+local SCROLLS_UP = 60
+local SCROLLS_DOWN = 60
+
+-- WhatsApp adds the rows a scroll brings into view over a moment.
+local SETTLE_MS = 250
+local LOOK_EVERY_MS = 100
+
+local function scroll_to_divider(direction, times)
+  for i = 1, times do
+    local list = sf.screen.find(MESSAGES)
+    if not list then
+      return nil
+    end
+    local scrolled = direction == 'up' and list:scrollBackward() or list:scrollForward()
+    if not scrolled then
+      return nil
+    end
+    local until_ms = sf.clock() + SETTLE_MS
+    repeat
+      local divider = find_divider()
+      if divider then
+        return divider
+      end
+      sf.sleep(LOOK_EVERY_MS)
+    until sf.clock() >= until_ms
+  end
+end
+
+sf.onCommand('unread', function()
+  if not sf.screen.find(MESSAGES) then
+    sf.message(tr('Open a chat first'))
+    return
+  end
+  local divider = find_divider() or scroll_to_divider('up', SCROLLS_UP)
+    or scroll_to_divider('down', SCROLLS_DOWN)
+  if divider then
+    divider:focus()
+  else
+    sf.message(tr('No unread messages in this chat'))
+  end
+end)
+
+-- Shown while the chat is scrolled up.
+local NEWEST_BUTTON = 'scroll_bottom'
+local NEWEST_WAIT_MS = 600
+
+local function last_row()
+  local list = sf.screen.find(MESSAGES)
+  local rows = list and list:children() or {}
+  for i = #rows, 1, -1 do
+    if rows[i].visible then
+      return rows[i]
+    end
+  end
+end
+
+sf.onCommand('newest', function()
+  if not sf.screen.find(MESSAGES) then
+    sf.message(tr('Open a chat first'))
+    return
+  end
+  local button = sf.screen.find(NEWEST_BUTTON)
+  if button and button.visible and sf.screen.click(button) then
+    sf.sleep(NEWEST_WAIT_MS)
+  end
+  local row = last_row()
+  if row then
+    row:focus()
+  end
+end)
+
+-- The rules of the reading settings, added while each is on. Parts a chat doesn't have are left out.
+local reading_rules = {}
+
+apply_reading_rules = function()
+  for _, rule in ipairs(reading_rules) do
+    sf.rules.remove(rule)
+  end
+  reading_rules = {}
+  if sf.settings.get('unreadFirst') then
+    reading_rules[#reading_rules + 1] = sf.rules.add({
+      id = 'contact_row_container',
+      activity = 'HomeActivity',
+      read = {
+        { from = 'conversations_row_message_count' },
+        { from = 'conversations_row_contact_name' },
+        { from = 'msg_from_tv' },
+        { from = 'message_type_indicator' },
+        { from = 'single_msg_tv' },
+        { from = 'conversations_row_date', before = tr('at') },
+        { from = 'mute_indicator' },
+      },
+    })
+  end
+  if sf.settings.get('shortVoiceButton') then
+    -- The button is an image to Android, so its role is set too.
+    reading_rules[#reading_rules + 1] =
+      sf.rules.add({
+        id = 'voice_note_btn', activity = 'Conversation', label = tr('Voice message'), role = 'button',
+      })
+  end
+end
+
+apply_reading_rules()
