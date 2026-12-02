@@ -1,6 +1,10 @@
 # SandFly scripts
 
-Lua scripts for the [SandFly](https://github.com/aaron-gh/SandFly) screen reader for Android. To use them, add this repository as a script source: in SandFly settings, go to **Apps** > **Scripts** > **Script sources** > **Add source**, and enter `github.com/aaron-gh/sandfly-scripts`. How to write scripts is in [Writing SandFly scripts](https://github.com/aaron-gh/SandFly/blob/master/docs/scripting.md).
+This repository is replaced by the SandFly directory. To find and install scripts, go to **Scripts** > **SandFly directory** in SandFly settings. To share a script, upload it to the directory. See [Scripts and custom labels](https://github.com/aaron-gh/SandFly/blob/master/docs/user-guide/en/20-scripts.md) in the SandFly user guide.
+
+## Scripts in this repository
+
+Lua scripts for the [SandFly](https://github.com/aaron-gh/SandFly) screen reader for Android. This repository is in SandFly's script sources by default, under **Scripts** > **Script sources**. How to write scripts is in [Writing SandFly scripts](https://github.com/aaron-gh/SandFly/blob/master/docs/scripting.md).
 
 | Script | App | Does | Author |
 |---|---|---|---|
