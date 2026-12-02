@@ -1,11 +1,11 @@
 local manifest = {
   id = 'whatsapp-messages',
   name = 'WhatsApp messages',
-  version = '3.6',
+  version = '4.0',
   author = 'Aaron Hewitt',
-  minApiVersion = 2,
-  testedApiVersion = 2,
-  description = 'Reads each message in a WhatsApp chat as one item: sender, content, the message it replies to, and time. Play, playback speed and the other buttons in a message are in its Actions menu. In the chats list, swiping skips each chat\'s photo, which opens the profile from the chat\'s Actions menu.',
+  minApiVersion = 6,
+  testedApiVersion = 7,
+  description = 'Reads each message in a WhatsApp chat as one item: sender, content, the message it replies to, and time. Play, playback speed and the other buttons in a message are in its Actions menu. In the chats list, swiping skips each chat\'s photo, which opens the profile from the chat\'s Actions menu. In a chat, one command records or sends a voice message: when not recording, it presses the voice message button, which starts a locked recording, and keeps SandFly quiet while you record, so that notifications are not heard. SandFly speaks again when you press Pause, Send or Cancel, or move focus yourself. Two more commands go to the unread messages and to the newest messages of a chat. Settings read each chat with its unread count first, and the voice message button by a short name.',
   apps = {
     { package = 'com.whatsapp', activity = 'Conversation' },
     { package = 'com.whatsapp', activity = 'HomeActivity' },
@@ -13,7 +13,19 @@ local manifest = {
     { package = 'com.whatsapp.w4b', activity = 'HomeActivity' },
   },
   permissions = { 'screen', 'actions', 'speech', 'input' },
-  settings = { { key = 'expandLong', type = 'switch', title = 'Expand long messages', default = true } },
+  settings = {
+    { key = 'expandLong', type = 'switch', title = 'Expand long messages', default = true },
+    { key = 'unreadFirst', type = 'switch', title = 'Unread count first in the chats list',
+      summary = 'Each chat is read with the number of unread messages first, then the name, the sender, the last message, the time and whether it is muted.' },
+    { key = 'shortVoiceButton', type = 'switch', title = 'Short name for the voice message button',
+      summary = 'The voice message button is read as Voice message, without WhatsApp\'s description of how to hold, swipe and lift it.' },
+  },
+  -- Assigned in Commands > Scripts.
+  commands = {
+    { id = 'vn', title = 'Record or send a voice message' },
+    { id = 'unread', title = 'Go to unread messages' },
+    { id = 'newest', title = 'Go to the newest messages' },
+  },
   rules = {
     { match = { parentId = 'list', className = 'ViewGroup' }, group = true, activity = 'Conversation' },
     -- A double tap on a photo message opens the photo, not the row.
@@ -202,25 +214,41 @@ local function split_time(rest)
   end
 end
 
--- "Alex Smith, voice message, 54 seconds, 09:11" has the sender first, and the time and "played"
--- last. A sound file reads "audio message" instead, and its row also shows the file name.
+-- "Alex Smith, voice message, 54 seconds, 09:11, played" names the sender first, then the kind and
+-- length, the time and the state. The row's id tells a voice message or a sound file in any
+-- language of WhatsApp, and the time on the row finds the time in the description, so the words
+-- around it can be in any language: "Pesan Budi, pesan suara, 26 detik, 06.35, telah diputar".
+-- A sound file's row also shows the file name.
+local VOICE_ROWS = { conversation_row_voice_note = true, conversation_row_audio = true }
+
 local function voice_of(r)
   if r.voice == nil then
     r.voice = false
-    local main = first(r, 'main_layout')
-    local description = main and main.contentDescription or ''
-    local voice_at = description:find(', voice message', 1, true)
-    local audio_at = description:find(', audio message', 1, true)
-    local at = voice_at and audio_at and math.min(voice_at, audio_at) or voice_at or audio_at
-    if at then
-      local rest = description:sub(at + 2)
-      local file = short_id(r.node) == 'conversation_row_audio' and text_in(r, 'description') or ''
-      local body, time, state = split_time(rest)
+    local kind = short_id(r.node)
+    if VOICE_ROWS[kind] then
+      local main = first(r, 'main_layout')
+      local description = clean(main and main.contentDescription)
+      local time = text_in(r, 'date')
+      local before, state = description, ''
+      local at = time ~= '' and description:find(', ' .. time, 1, true)
+      if at then
+        before = description:sub(1, at - 1)
+        state = (description:sub(at + 2 + #time):gsub('^,%s*', ''))
+      else
+        local body, found, rest = split_time(description)
+        if body then
+          before, time, state = body, found, rest or ''
+        end
+      end
+      -- The first part names the sender in WhatsApp's words, such as "Pesan Budi".
+      local body = before:match('^[^,]*,%s*(.*)$') or before
+      local picture = first(r, 'picture') or first(r, 'participant_picture')
+      local file = kind == 'conversation_row_audio' and text_in(r, 'description') or ''
       r.voice = {
-        sender = clean(description:sub(1, at - 1)),
-        body = join({ body or rest, file }, ', '),
-        time = time or '',
-        state = state or '',
+        sender = picture and clean(picture.contentDescription) or '',
+        body = join({ body, file }, ', '),
+        time = time,
+        state = state,
       }
     end
   end
@@ -232,7 +260,20 @@ local function poll_of(r)
   if r.poll == nil then
     r.poll = false
     local main = first(r, 'polls_main_layout')
-    if main then
+    if main and text_in(r, 'poll_name') == '' then
+      -- WhatsApp may leave the question and the options out of what screen readers see, as in
+      -- Indonesian. The poll's description still has them: "Polling Anda, Test?.\nPilih satu\n
+      -- Jumlah suara terbanyakYa 1 suara. 07.11." Its first part names the sender, and the time
+      -- is said on its own.
+      local text = clean(main.contentDescription)
+      local time = text_in(r, 'date')
+      if time ~= '' then
+        text = text:gsub('[%.%s]*' .. time:gsub('%p', '%%%0') .. '[%.%s]*$', '')
+      end
+      text = text:match('^[^,]*,%s*(.*)$') or text
+      text = text:gsub('%s*\n%s*', ', ')
+      r.poll = { sender = '', body = text ~= '' and (tr('poll') .. ': ' .. text) or tr('poll') }
+    elseif main then
       local name = text_in(r, 'poll_name')
       local description = main.contentDescription or ''
       local end_at = description:find(', ' .. name .. '.', 1, true)
@@ -259,9 +300,20 @@ local function sender_of(r, depth)
   if named ~= '' then
     return named
   end
+  -- A group member with no name shows only the phone number, which WhatsApp leaves out of what
+  -- screen readers see, so it is used only where it is there.
+  local number = text_in(r, 'secondary_name_in_group_tv')
+  if number ~= '' then
+    return number
+  end
   local known = (voice_of(r) or poll_of(r) or {}).sender
   if present(known) then
     return known
+  end
+  -- An empty name is still a name of its own: the message isn't from the sender of the message
+  -- before it, so no sender is said rather than the wrong one.
+  if first(r, 'name_in_group_tv') then
+    return ''
   end
   if is_outgoing(r) then
     return tr('You')
@@ -288,14 +340,16 @@ local function sender_of(r, depth)
   return contact_name(r.list)
 end
 
--- "Voice message, 2 minutes, 33 seconds elapsed"; "0 seconds elapsed" before it has played.
+-- "Voice message, 2 minutes, 33 seconds elapsed", or "Pesan suara, 3 detik berlalu." in Indonesian.
+-- The seek bar's position tells whether it has played, in any language, and the part after the
+-- first comma is said.
 local function elapsed_of(r)
   local seek_bar = first(r, 'audio_seekbar')
-  local elapsed = seek_bar and (seek_bar.contentDescription or ''):match('^Voice message, (.*) elapsed$')
-  if elapsed and elapsed ~= '0 seconds' then
-    return elapsed .. ' ' .. tr('elapsed')
+  local position = seek_bar and seek_bar.range and seek_bar.range.current or 0  if position <= 0 then
+    return ''
   end
-  return ''
+  local label = clean(seek_bar.contentDescription)
+  return (label:match('^[^,]*,%s*(.-)%.?$') or '')
 end
 
 local function label_of(item, depth)
@@ -317,8 +371,9 @@ local function document_of(r)
   if short_id(r.node) ~= 'conversation_row_document' then
     return ''
   end
+  -- The file's name, before the first text in the document, which is "Forwarded" on a forwarded one.
   local content = first(r, 'content')
-  local label = content and label_of(content) or ''
+  local label = present(text_in(r, 'title')) or (content and label_of(content)) or ''
   return label ~= '' and (tr('document') .. ': ' .. label) or tr('document')
 end
 
@@ -327,21 +382,24 @@ local function photo_of(r)
   if short_id(r.node) ~= 'conversation_row_image' then
     return ''
   end
+  -- The image's label is "Enlarge photo", or "Perbesar foto" in Indonesian, so only the size of a
+  -- photo that isn't downloaded is kept from it.
   local image = first(r, 'image')
   local label = clean(image and image.contentDescription)
-  if label == '' or label:lower() == 'enlarge photo' then
-    return tr('photo')
-  end
-  if label:sub(1, 5):lower() == 'photo' then
-    return tr('photo') .. label:sub(6)
-  end
-  return label
+  local size = label:match('%d[%d.,]*%s*[kKMG]?B')
+  return size and (tr('photo') .. ' ' .. size) or tr('photo')
+end
+
+-- A video reads as "video", whatever WhatsApp's language, with its caption after it.
+local function video_of(r)
+  return short_id(r.node) == 'conversation_row_video' and tr('video') or ''
 end
 
 -- The quote's frame and holder have no text of their own, so Android leaves them out of what a
 -- screen reader sees; only the quote's title and text are there.
 local function reply_of(r)
-  local author = text_in(r, 'quoted_title')
+  -- A group member with no name shows only the phone number, under the empty name.
+  local author = present(text_in(r, 'quoted_title')) or text_in(r, 'quoted_subtitle')
   local quoted = text_in(r, 'quoted_text')
   if author == '' and quoted == '' then
     return ''
@@ -373,8 +431,15 @@ local SKIP_IDS = {
   conversation_row_date_divider = true, group_profile_initials = true,
 }
 local function bubble_text_of(r)
-  -- A text message's bubble has nothing to say of its own, so screen readers don't see it.
+  -- A bubble that describes itself, as a voice message's does, already says the time and the
+  -- state, and the texts in it would say them again.
   local main = main_of(r) or r.node
+  local own = clean(main.contentDescription)
+  if own ~= '' then
+    r.described = true
+    return own
+  end
+  -- A text message's bubble has nothing to say of its own, so screen readers don't see it.
   local texts, seen = {}, {}
   for _, item in ipairs(main:findAll({}, MAX_BUBBLE_ITEMS)) do
     if #texts >= MAX_BUBBLE_TEXTS then
@@ -412,7 +477,7 @@ local function describe(r)
     body = poll.body
   else
     local text = present(text_in(r, 'message_text')) or text_in(r, 'caption')
-    body = join({ present(document_of(r)) or photo_of(r), text }, ', ')
+    body = join({ present(document_of(r)) or present(photo_of(r)) or video_of(r), text }, ', ')
   end
   local notices = {}
   for _, info in ipairs(all_of(r, 'info', MAX_NOTICES)) do
@@ -434,7 +499,7 @@ local function describe(r)
     body ~= '' and preview,
     reply_of(r),
     reactions_of(r),
-    join({ time, state, text_in(r, 'conversation_row_date_divider') }, ', ')
+    not r.described and join({ time, state, text_in(r, 'conversation_row_date_divider') }, ', ')
   )
   for _, notice in ipairs(notices) do
     parts.n = parts.n + 1
@@ -443,9 +508,27 @@ local function describe(r)
   return join(parts, ', ')
 end
 
+local function inside(item, outer)
+  local b, o = item.bounds, outer.bounds
+  return b and o and b.left >= o.left and b.top >= o.top and b.right <= o.right and b.bottom <= o.bottom
+end
+
+-- WhatsApp's "Read more", "Baca selengkapnya" in Indonesian, is a link with no id at the end of a
+-- long message's text. The other links in the text are addresses, phone numbers and emails, which
+-- the text holds and which have dots, slashes, @ or digits. So the link with none of those whose
+-- label isn't in the text is "Read more", in any language. An address that the cut-off text shows
+-- only in part still has its dots.
 local function read_more_in(r)
+  local holder = first(r, 'message_text') or first(r, 'caption')
+  local text = holder and clean(holder.text):lower() or ''
   for _, item in ipairs(r.items) do
-    if item.contentDescription == 'Read more' then
+    local label = clean(item.contentDescription)
+    if label == 'Read more' then
+      return item
+    end
+    if holder and item ~= holder and label ~= '' and item.clickable and short_id(item) == ''
+        and not label:find('[%./@%d]') and inside(item, holder)
+        and not text:find(label:lower(), 1, true) then
       return item
     end
   end
@@ -464,7 +547,7 @@ local function expand(row, list, read_more, count)
   for _ = 1, EXPAND_ATTEMPTS do
     sf.sleep(EXPAND_DELAY)
     current = current:refresh() or current
-    if not current:find({ contentDescription = 'Read more' }) then
+    if not read_more_in(read_row(current, list)) then
       break
     end
   end
@@ -475,9 +558,12 @@ local function expand(row, list, read_more, count)
 end
 
 local expand_long = sf.settings.get('expandLong') ~= false
+local apply_reading_rules -- below
 sf.onSettingChange(function(key, value)
   if key == 'expandLong' then
     expand_long = value ~= false
+  elseif key == 'unreadFirst' or key == 'shortVoiceButton' then
+    apply_reading_rules()
   end
 end)
 
@@ -501,7 +587,9 @@ local function say_row(item, fallback, count)
   end
 end
 
+local end_quiet_on_input -- below
 sf.onFocus(function(item, text)
+  end_quiet_on_input()
   focus_count = focus_count + 1
   -- Only the id is looked at here, which needs no call to WhatsApp.
   if short_id(item):sub(1, 17) ~= 'conversation_row_' then
@@ -621,4 +709,257 @@ sf.onActions(function(item)
   end
   return actions
 end)
--- SandFly signature: MEUCIQDp4W+IKoalTRDc/JLSlwzSxhZX2hdNd6Xk+mcgWNgj5QIgT6/KF4gAhJjfUnfVkB9mQzf7CrBpeC/gamvnyucAMdI=
+
+-- The voice message command finds its buttons by view id, so it works in any language.
+local MIC = 'voice_note_btn'
+local SEND = 'draft_send_v2'
+local DURATION = 'voice_note_info_v2'
+
+local function visible(query)
+  local found = sf.screen.find(query)
+  if found and found.visible then
+    return found
+  end
+end
+
+local function is_recording()
+  return visible(SEND) ~= nil and visible(DURATION) ~= nil
+end
+
+local function has_id(item, id)
+  return item ~= nil and item.id ~= nil and item.id:find(':id/' .. id .. '$') ~= nil
+end
+
+-- SandFly is muted while recording, so that notifications aren't recorded. A mute lasts at most
+-- 10 seconds, so it is renewed.
+local MUTE_MS = 10000
+local quiet = false
+local renew_timer = nil
+
+-- The script's own focus and press of the button don't end the quiet.
+local OWN_ACTIONS_MS = 1500
+local own_actions_until = 0
+
+-- After sending, WhatsApp moves focus around for a moment.
+local AFTER_SEND_MS = 2000
+
+local function mute(ms)
+  sf.feedback.mute({ speech = true, sounds = true }, ms or MUTE_MS)
+end
+
+local function stop_quiet()
+  if not quiet then
+    return
+  end
+  quiet = false
+  if renew_timer then
+    sf.clearTimer(renew_timer)
+    renew_timer = nil
+  end
+  sf.feedback.unmute()
+end
+
+local function start_quiet()
+  quiet = true
+  mute()
+  renew_timer = sf.setInterval(function()
+    if not quiet then
+      return
+    end
+    if is_recording() then
+      mute()
+    else
+      stop_quiet()
+    end
+  end, MUTE_MS - 1000)
+end
+
+-- Pause, Send, Cancel or any other press ends the quiet.
+sf.onClick(function(event)
+  if quiet and sf.clock() >= own_actions_until then
+    stop_quiet()
+  end
+  if has_id(event.node, SEND) then
+    mute(AFTER_SEND_MS)
+  end
+end)
+
+-- So does focus moved by the user.
+end_quiet_on_input = function()
+  if quiet and sf.clock() >= own_actions_until then
+    stop_quiet()
+  end
+end
+
+sf.onAppLeave(function()
+  stop_quiet()
+end)
+
+local function send()
+  stop_quiet()
+  local button = visible(SEND)
+  if button and sf.screen.click(button) then
+    mute(AFTER_SEND_MS)
+    sf.vibrate(80)
+  else
+    sf.message(tr('The send button could not be pressed'))
+  end
+end
+
+local function record()
+  local mic = visible(MIC)
+  if not mic then
+    sf.message(tr('No voice message button on this screen'))
+    return
+  end
+  own_actions_until = sf.clock() + OWN_ACTIONS_MS
+  start_quiet()
+  -- The button has no click action, and a tap doesn't record. The activate command, as a double tap,
+  -- starts a locked recording.
+  mic:focus()
+  sf.sleep(100)
+  if sf.commands.run('PERFORM_CLICK_ACTION') == false then
+    stop_quiet()
+    sf.message(tr('The voice message button could not be pressed'))
+    return
+  end
+  for _ = 1, 20 do
+    sf.sleep(100)
+    if is_recording() then
+      sf.vibrate({ 60, 80, 60 })
+      return
+    end
+  end
+  stop_quiet()
+  sf.message(tr('The recording did not lock'))
+end
+
+sf.onCommand('vn', function()
+  if is_recording() then
+    send()
+  else
+    record()
+  end
+end)
+
+-- The divider above the first unread message of a chat, and the one WhatsApp shows instead, with a
+-- Meta AI summary, when there are many.
+local UNREAD_DIVIDERS = { 'unread_divider_tv', 'meta_ai_unread_tv' }
+local MESSAGES = { id = 'list', className = 'ListView' }
+
+-- A divider in the list counts even when not shown, as WhatsApp can put it under the title bar.
+-- Focusing it brings it into view.
+local function find_divider()
+  for _, id in ipairs(UNREAD_DIVIDERS) do
+    local divider = sf.screen.find(id)
+    if divider then
+      return divider
+    end
+  end
+end
+
+-- With many unread messages, the divider is many screens up.
+local SCROLLS_UP = 60
+local SCROLLS_DOWN = 60
+
+-- WhatsApp adds the rows a scroll brings into view over a moment.
+local SETTLE_MS = 250
+local LOOK_EVERY_MS = 100
+
+local function scroll_to_divider(direction, times)
+  for i = 1, times do
+    local list = sf.screen.find(MESSAGES)
+    if not list then
+      return nil
+    end
+    local scrolled = direction == 'up' and list:scrollBackward() or list:scrollForward()
+    if not scrolled then
+      return nil
+    end
+    local until_ms = sf.clock() + SETTLE_MS
+    repeat
+      local divider = find_divider()
+      if divider then
+        return divider
+      end
+      sf.sleep(LOOK_EVERY_MS)
+    until sf.clock() >= until_ms
+  end
+end
+
+sf.onCommand('unread', function()
+  if not sf.screen.find(MESSAGES) then
+    sf.message(tr('Open a chat first'))
+    return
+  end
+  local divider = find_divider() or scroll_to_divider('up', SCROLLS_UP)
+    or scroll_to_divider('down', SCROLLS_DOWN)
+  if divider then
+    divider:focus()
+  else
+    sf.message(tr('No unread messages in this chat'))
+  end
+end)
+
+-- Shown while the chat is scrolled up.
+local NEWEST_BUTTON = 'scroll_bottom'
+local NEWEST_WAIT_MS = 600
+
+local function last_row()
+  local list = sf.screen.find(MESSAGES)
+  local rows = list and list:children() or {}
+  for i = #rows, 1, -1 do
+    if rows[i].visible then
+      return rows[i]
+    end
+  end
+end
+
+sf.onCommand('newest', function()
+  if not sf.screen.find(MESSAGES) then
+    sf.message(tr('Open a chat first'))
+    return
+  end
+  local button = sf.screen.find(NEWEST_BUTTON)
+  if button and button.visible and sf.screen.click(button) then
+    sf.sleep(NEWEST_WAIT_MS)
+  end
+  local row = last_row()
+  if row then
+    row:focus()
+  end
+end)
+
+-- The rules of the reading settings, added while each is on. Parts a chat doesn't have are left out.
+local reading_rules = {}
+
+apply_reading_rules = function()
+  for _, rule in ipairs(reading_rules) do
+    sf.rules.remove(rule)
+  end
+  reading_rules = {}
+  if sf.settings.get('unreadFirst') then
+    reading_rules[#reading_rules + 1] = sf.rules.add({
+      id = 'contact_row_container',
+      activity = 'HomeActivity',
+      read = {
+        { from = 'conversations_row_message_count' },
+        { from = 'conversations_row_contact_name' },
+        { from = 'msg_from_tv' },
+        { from = 'message_type_indicator' },
+        { from = 'single_msg_tv' },
+        { from = 'conversations_row_date', before = tr('at') },
+        { from = 'mute_indicator' },
+      },
+    })
+  end
+  if sf.settings.get('shortVoiceButton') then
+    -- The button is an image to Android, so its role is set too.
+    reading_rules[#reading_rules + 1] =
+      sf.rules.add({
+        id = 'voice_note_btn', activity = 'Conversation', label = tr('Voice message'), role = 'button',
+      })
+  end
+end
+
+apply_reading_rules()
